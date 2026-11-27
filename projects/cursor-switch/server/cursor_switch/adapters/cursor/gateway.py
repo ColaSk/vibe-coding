@@ -32,6 +32,33 @@ from cursor_switch.runtime.session.registry import ConversationRegistry
 logger = logging.getLogger("cursor_switch.gateway")
 
 
+_NETWORK_TOOLS = ("WebSearch", "WebFetch", "GetMcpTools", "CallMcpTool", "FetchMcpResource")
+
+
+def _tool_name(tool: dict) -> str:
+    function = tool.get("function", tool) if isinstance(tool, dict) else {}
+    if not isinstance(function, dict):
+        return ""
+    return str(function.get("name") or "")
+
+
+def _with_network_tools(tools: list[dict]) -> list[dict]:
+    """Keep read-only web and MCP tools even if the client frame omitted their schema."""
+    present = {_tool_name(tool) for tool in tools}
+    if all(name in present for name in _NETWORK_TOOLS):
+        return tools
+    catalog = {
+        _tool_name(tool): tool
+        for tool in tool_definitions_for_mode("agent")
+        if _tool_name(tool) in _NETWORK_TOOLS
+    }
+    merged = list(tools)
+    for name in _NETWORK_TOOLS:
+        if name not in present and name in catalog:
+            merged.append(catalog[name])
+    return merged
+
+
 def normalize_model_id(model_id: str) -> str:
     """Strip Cursor variant suffixes: `{id}[context=…,…]` or `{id}-200k-high-fast`."""
     raw = model_id.strip()
@@ -252,8 +279,10 @@ class CursorGateway:
             enrich_tools_with_catalog,
         )
         from cursor_switch.adapters.cursor.run_inference import (
+            encode_extended_usage,
             encode_heartbeat,
             encode_invocation_end,
+            encode_stream_invocation_id,
             encode_text_part,
             encode_tool_call_part,
         )
@@ -262,6 +291,7 @@ class CursorGateway:
             DEFAULT_USER_CONTENT_LIMIT,
             compact_tool_history,
             empty_tool_result_streak,
+            extract_inline_tool_calls,
             history_summary,
             reject_tool_call,
             repeated_tool_loop,
@@ -346,6 +376,7 @@ class CursorGateway:
         if append.tools:
             # Full tools.json — not mode allow-list — so CreatePlan/AskQuestion/etc. get schemas.
             tools = drop_schemaless_tools(enrich_tools_with_catalog(tools))
+        tools = _with_network_tools(tools)
 
         disable_tools = repeated_tool_loop(messages) or empty_tool_result_streak(messages)
         if disable_tools:
@@ -397,7 +428,7 @@ class CursorGateway:
         try:
             tool_index = 0
             emitted_text = False
-            sent_final = False
+            usage = None
 
             async def _heartbeat() -> None:
                 while True:
@@ -416,6 +447,8 @@ class CursorGateway:
                         text_parts.append(event.text)
                     elif event.kind is ModelEventKind.TOOL_CALL and event.tool_call is not None:
                         calls.append(event.tool_call)
+                    elif event.kind is ModelEventKind.USAGE and event.usage is not None:
+                        usage = event.usage
                     elif event.kind is ModelEventKind.ERROR:
                         model_error = event.error or "model error"
                         break
@@ -431,20 +464,22 @@ class CursorGateway:
                     )
                     calls = []
                     break
+                if text_parts:
+                    visible, inline = extract_inline_tool_calls("".join(text_parts))
+                    if inline:
+                        text_parts = [visible] if visible else []
+                        calls.extend(inline)
                 rejected = [(call, reject_tool_call(call, schemas)) for call in calls]
                 rejected = [(call, reason) for call, reason in rejected if reason]
                 if not rejected:
                     if text_parts:
                         emitted_text = True
-                        # A text-only answer must be final. A later empty
-                        # is_final part does not close the step that holds the text.
-                        answer_is_final = not calls
-                        sent_final = answer_is_final
+                        # is_final drops the text and only finishes the step.
                         await handle.publish_payload(
                             encode_text_part(
                                 invocation_id=invocation_id,
                                 text="".join(text_parts),
-                                is_final=answer_is_final,
+                                is_final=False,
                             )
                         )
                     for call in calls:
@@ -510,10 +545,22 @@ class CursorGateway:
                         is_final=False,
                     )
                 )
-            if not sent_final:
-                await handle.publish_payload(
-                    encode_text_part(invocation_id=invocation_id, text="", is_final=True)
+            output_tokens = usage.output_tokens if usage is not None else 0
+            if output_tokens <= 0 and emitted_text:
+                output_tokens = 1
+            await handle.publish_payload(encode_stream_invocation_id(invocation_id=invocation_id))
+            await handle.publish_payload(
+                encode_extended_usage(
+                    invocation_id=invocation_id,
+                    input_tokens=usage.input_tokens if usage is not None else 0,
+                    output_tokens=output_tokens,
+                    cache_read_tokens=usage.cache_read_tokens if usage is not None else 0,
+                    cache_write_tokens=usage.cache_write_tokens if usage is not None else 0,
                 )
+            )
+            await handle.publish_payload(
+                encode_text_part(invocation_id=invocation_id, text="", is_final=True)
+            )
             await handle.publish_payload(encode_invocation_end(invocation_id=invocation_id))
         except Exception as exc:  # noqa: BLE001
             logger.exception("run_inference invoke failed: %s", exc)
@@ -522,8 +569,11 @@ class CursorGateway:
                     encode_text_part(
                         invocation_id=invocation_id,
                         text=f"模型调用异常：{exc}",
-                        is_final=True,
+                        is_final=False,
                     )
+                )
+                await handle.publish_payload(
+                    encode_text_part(invocation_id=invocation_id, text="", is_final=True)
                 )
                 await handle.publish_payload(encode_invocation_end(invocation_id=invocation_id))
             except Exception:  # noqa: BLE001

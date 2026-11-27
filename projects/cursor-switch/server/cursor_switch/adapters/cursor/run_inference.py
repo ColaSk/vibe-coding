@@ -479,9 +479,41 @@ def encode_run_ready(
 
 
 def encode_text_part(*, invocation_id: str, text: str, is_final: bool = False) -> bytes:
-    """RunInferenceServerMessage { invocation_response: { id, response: { text_part } } }."""
+    """RunInferenceServerMessage { invocation_response: { id, response: { text_part } } }.
+
+    Cursor treats is_final as a finish marker and discards that part's text.
+    Visible text must be sent with is_final false, then an empty final part.
+    """
     text_part = encode_string(1, text) + encode_bool(2, is_final)
     response = encode_message_field(1, text_part)
+    body = encode_string(1, invocation_id) + encode_message_field(2, response)
+    return encode_message_field(3, body)
+
+
+def encode_stream_invocation_id(*, invocation_id: str) -> bytes:
+    """InferenceStreamResponse.invocation_id, the id executeToolStream compares."""
+    info = encode_string(1, invocation_id)
+    response = encode_message_field(7, info)
+    body = encode_string(1, invocation_id) + encode_message_field(2, response)
+    return encode_message_field(3, body)
+
+
+def encode_extended_usage(
+    *,
+    invocation_id: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> bytes:
+    """InferenceStreamResponse.extended_usage. Zero output tokens marks an empty turn."""
+    usage = (
+        encode_int64(1, input_tokens)
+        + encode_int64(2, output_tokens)
+        + encode_int64(3, cache_read_tokens)
+        + encode_int64(4, cache_write_tokens)
+    )
+    response = encode_message_field(5, usage)
     body = encode_string(1, invocation_id) + encode_message_field(2, response)
     return encode_message_field(3, body)
 

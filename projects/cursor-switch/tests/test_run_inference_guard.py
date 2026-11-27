@@ -18,6 +18,25 @@ def _assistant_call(name: str, **args: object) -> Message:
     )
 
 
+def test_extract_inline_tool_calls_hides_markup() -> None:
+    from cursor_switch.adapters.cursor.run_inference_guard import extract_inline_tool_calls
+
+    raw = (
+        "我先了解工具用法。"
+        '<|open|>tools<|sep|><|open|>call tool="GetMcpTools" index="1"<|sep|>'
+        '<|open|>argument key="server" type="string"<|sep|>user-rea<|close|>argument'
+        '<|open|>argument key="toolName" type="string"<|sep|>inspect_web_page<|close|>argument'
+        "<|close|>call<|sep|><|close|>tools<|sep|>"
+    )
+    visible, calls = extract_inline_tool_calls(raw)
+    assert visible == "我先了解工具用法。"
+    assert len(calls) == 1
+    assert calls[0].name == "GetMcpTools"
+    assert calls[0].id == "call_1"
+    assert calls[0].arguments == {"server": "user-rea", "toolName": "inspect_web_page"}
+    assert "<|open|>" not in visible
+
+
 def test_reject_tool_call_blocks_unadvertised_and_missing_required() -> None:
     from cursor_switch.adapters.cursor.run_inference_guard import (
         reject_tool_call,

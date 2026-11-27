@@ -3,10 +3,78 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from typing import Any
 
 from cursor_switch.runtime.domain.types import Message, MessageRole, ToolCall
+
+
+_CALL_START = re.compile(
+    r'<\|open\|>call tool="(?P<name>[^"]+)" index="(?P<index>\d+)"<\|sep\|>'
+)
+_NAMED_ARG = re.compile(
+    r'<\|open\|>argument key="(?P<key>[^"]+)" type="(?P<type>[^"]*)"<\|sep\|>'
+    r"(?P<value>.*?)<\|close\|>argument",
+    re.DOTALL,
+)
+
+
+def _coerce_arg(type_name: str, value: str) -> Any:
+    text = value.strip()
+    if type_name in {"number", "integer"}:
+        try:
+            return int(text) if type_name == "integer" else float(text)
+        except ValueError:
+            return text
+    if type_name == "boolean":
+        return text.lower() == "true"
+    return text
+
+
+def _arguments_from_call_body(body: str) -> dict[str, Any]:
+    named = list(_NAMED_ARG.finditer(body))
+    if named:
+        return {
+            match.group("key"): _coerce_arg(match.group("type"), match.group("value"))
+            for match in named
+        }
+    raw = body.split("<|close|>", 1)[0].strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"raw": raw}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def extract_inline_tool_calls(text: str) -> tuple[str, list[ToolCall]]:
+    """Split a leaked `<|open|>tools` transcript into visible text and tool calls.
+
+    Some upstream models emit their native tool markup as plain text instead of
+    a structured tool_use block. Cursor would otherwise show that markup.
+    """
+    if "<|open|>call " not in text:
+        return text, []
+    starts = list(_CALL_START.finditer(text))
+    calls: list[ToolCall] = []
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+        body = text[match.end() : end]
+        close = body.find("<|close|>call")
+        if close >= 0:
+            body = body[:close]
+        calls.append(
+            ToolCall(
+                id=f"call_{match.group('index')}",
+                name=match.group("name"),
+                arguments=_arguments_from_call_body(body),
+            )
+        )
+    cut = text.find("<|open|>")
+    visible = text[:cut].strip() if cut >= 0 else text
+    return visible, calls
 
 
 def tool_parameter_schemas(tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:

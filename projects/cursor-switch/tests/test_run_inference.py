@@ -184,6 +184,37 @@ def test_encode_run_ready_and_text() -> None:
     part = encode_text_part(invocation_id="inv-1", text="hi", is_final=False)
     assert b"hi" in part
     assert b"inv-1" in part
+    # is_final is the finish marker; the text part itself must not be final.
+    text_msg = None
+    response = None
+    for field, wire, value in iter_fields(part):
+        if field == 3 and wire == 2 and isinstance(value, bytes):
+            for f2, w2, v2 in iter_fields(value):
+                if f2 == 2 and w2 == 2 and isinstance(v2, bytes):
+                    response = v2
+    assert response is not None
+    for field, wire, value in iter_fields(response):
+        if field == 1 and wire == 2 and isinstance(value, bytes):
+            text_msg = value
+    assert text_msg is not None
+    flags = [value for field, wire, value in iter_fields(text_msg) if field == 2]
+    assert flags == [] or flags == [0]
+
+
+def test_stream_invocation_id_and_usage() -> None:
+    from cursor_switch.adapters.cursor.run_inference import (
+        encode_extended_usage,
+        encode_stream_invocation_id,
+    )
+
+    ident = encode_stream_invocation_id(invocation_id="step-1")
+    assert b"step-1" in ident
+    usage = encode_extended_usage(
+        invocation_id="step-1",
+        input_tokens=3,
+        output_tokens=12,
+    )
+    assert b"step-1" in usage
 
 
 def test_encode_run_accepted() -> None:

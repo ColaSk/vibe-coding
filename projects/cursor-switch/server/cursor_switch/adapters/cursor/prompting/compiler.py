@@ -13,11 +13,20 @@ AgentMode = Literal["agent", "ask", "plan", "debug", "multitask", "subagent"]
 
 def _assets_root() -> Path:
     # Prefer packaged path under cursor_switch/prompt/cursor
+    candidates: list[Path] = []
     try:
         root = resources.files("cursor_switch.prompt.cursor")
-        return Path(str(root))
+        candidates.append(Path(str(root)))
     except Exception:  # noqa: BLE001
-        return Path(__file__).resolve().parents[3] / "prompt" / "cursor"
+        pass
+    meipass = getattr(__import__("sys"), "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "cursor_switch" / "prompt" / "cursor")
+    candidates.append(Path(__file__).resolve().parents[3] / "prompt" / "cursor")
+    for path in candidates:
+        if (path / "tools.json").is_file():
+            return path
+    return candidates[-1]
 
 
 @lru_cache(maxsize=1)
